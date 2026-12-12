@@ -1,789 +1,979 @@
-// Global state management
-let currentUser = null;
-let isAdmin = false;
-let articles = [];
-let cmsArticles = [];
-let currentView = 'home';
-let isDarkMode = false;
+'use strict';
 
-// Netlify Identity integration
-if (window.netlifyIdentity) {
-  window.netlifyIdentity.on("init", user => {
-    if (!user) {
-      window.netlifyIdentity.on("login", () => {
-        document.location.href = "/admin/";
-      });
-    }
-  });
-}
-
-// Initialize the application
-document.addEventListener('DOMContentLoaded', function() {
-    initializeApp();
+/*
+ * Site configuration
+ * The public portfolio and Decap CMS use the same GitHub repository.
+ * Markdown content is read from content/articles on the main branch.
+ */
+const SITE_CONFIG = Object.freeze({
+    githubOwner: 'ant-cw',
+    githubRepository: 'studio',
+    githubBranch: 'main',
+    articlesDirectory: 'content/articles',
+    articlesPerPage: 100
 });
 
+const THEME_STORAGE_KEY = 'siteTheme';
+const LEGACY_THEME_STORAGE_KEY = 'capitalTrendTheme';
+
+const state = {
+    articles: [],
+    currentView: 'home',
+    isDarkMode: false,
+    activeArticleId: null,
+    lastFocusedElement: null,
+    loadError: null
+};
+
+const dom = {};
+
+document.addEventListener('DOMContentLoaded', initializeApp, { once: true });
+
 function initializeApp() {
-    loadStoredData();
-    setupEventListeners();    loadCMSArticles();
-    checkTheme();
-    
-    // Set up periodic refresh to check for new CMS articles (every 5 minutes)
-    setInterval(() => {
-        console.log('Checking for new CMS articles...');
-        loadCMSArticles();
-    }, 5 * 60 * 1000);
+    cacheDOMElements();
+    setupEventListeners();
+    initializeTheme();
+    activateSection(getInitialSection(), false);
+    loadCMSArticles();
 }
 
-// Load data from localStorage
-function loadStoredData() {
-    const storedArticles = localStorage.getItem('capitalTrendArticles');
-    if (storedArticles) {
-        articles = JSON.parse(storedArticles);
-    }
-    
-    const storedTheme = localStorage.getItem('capitalTrendTheme');
-    if (storedTheme === 'dark') {
-        isDarkMode = true;
-        document.body.setAttribute('data-theme', 'dark');
-    }
+function cacheDOMElements() {
+    dom.navLinks = Array.from(document.querySelectorAll('.nav-link'));
+    dom.sectionLinks = Array.from(document.querySelectorAll('a[href^="#"]'));
+    dom.navList = document.getElementById('primaryNavigation');
+    dom.themeToggle = document.getElementById('themeToggle');
+    dom.mobileMenuToggle = document.getElementById('mobileMenuToggle');
+
+    dom.searchForm = document.getElementById('searchForm');
+    dom.searchInput = document.getElementById('searchInput');
+    dom.searchResultsSection = document.getElementById('searchResultsSection');
+    dom.searchResultsGrid = document.getElementById('searchResultsGrid');
+    dom.clearSearchBtn = document.getElementById('clearSearchBtn');
+
+    dom.homeProjectsGrid = document.getElementById('homeProjectsGrid');
+    dom.homeDevlogGrid = document.getElementById('homeDevlogGrid');
+    dom.projectsGrid = document.getElementById('projectsGrid');
+    dom.devlogGrid = document.getElementById('devlogGrid');
+    dom.categoryFilter = document.getElementById('categoryFilter');
+    dom.dateFilter = document.getElementById('dateFilter');
+
+    dom.articleModal = document.getElementById('articleModal');
+    dom.closeArticleModal = document.getElementById('closeArticleModal');
+    dom.modalArticleMeta = document.getElementById('modalArticleMeta');
+    dom.modalArticleTitle = document.getElementById('modalArticleTitle');
+    dom.modalArticleContent = document.getElementById('modalArticleContent');
 }
 
-// Save data to localStorage
-function saveData() {
-    localStorage.setItem('capitalTrendArticles', JSON.stringify(articles));
-}
-
-// Setup all event listeners
 function setupEventListeners() {
-    // Navigation
-    document.querySelectorAll('.nav-link').forEach(link => {
-        link.addEventListener('click', handleNavigation);
-    });
-    
-    // Mobile menu toggle
-    document.getElementById('mobileMenuToggle').addEventListener('click', toggleMobileMenu);
-    
-    // Theme toggle
-    document.getElementById('themeToggle').addEventListener('click', toggleTheme);
-    
-    // Search functionality
-    document.getElementById('searchBtn').addEventListener('click', handleSearch);
-    document.getElementById('searchInput').addEventListener('keypress', function(e) {
-        if (e.key === 'Enter') {
-            handleSearch();
+    dom.sectionLinks.forEach((link) => {
+        const targetId = link.getAttribute('href')?.replace(/^#/, '');
+        if (targetId && document.getElementById(targetId)?.classList.contains('section')) {
+            link.addEventListener('click', handleNavigation);
         }
     });
-    
-    // Archive filters
-    document.getElementById('categoryFilter').addEventListener('change', filterArchive);
-    document.getElementById('dateFilter').addEventListener('change', filterArchive);
-    
-    // Admin dashboard
-    document.getElementById('logoutBtn').addEventListener('click', signOut);
-    document.getElementById('articleForm').addEventListener('submit', handleArticleSubmission);
-    
-    // File upload handling
-    document.getElementById('imageUpload').addEventListener('change', handleFileUpload);
-    document.getElementById('pdfUpload').addEventListener('change', handleFileUpload);
-    document.getElementById('docsLink').addEventListener('input', handleDocsLink);
-    
-    // Firebase Authentication event listeners
-    document.getElementById('signUpBtn').addEventListener('click', signUp);
-    document.getElementById('signInBtn').addEventListener('click', signIn);
-    document.getElementById('sendVerificationBtn').addEventListener('click', sendVerification);
-    document.getElementById('signOutBtn').addEventListener('click', signOut);
-    
-    // Article modal event listeners
-    document.getElementById('closeArticleModal').addEventListener('click', closeArticleModal);
-    document.getElementById('articleModal').addEventListener('click', function(e) {
-        if (e.target === this) {
-            closeArticleModal();
-        }
-    });
-    
-    // Make auth state handler globally available
-    window.handleAuthStateChange = handleAuthStateChange;
+
+    addListener(dom.themeToggle, 'click', toggleTheme);
+    addListener(dom.mobileMenuToggle, 'click', toggleMobileMenu);
+    addListener(dom.searchForm, 'submit', handleSearch);
+    addListener(dom.clearSearchBtn, 'click', clearSearch);
+    addListener(dom.categoryFilter, 'change', renderProjects);
+    addListener(dom.dateFilter, 'change', renderProjects);
+    addListener(dom.closeArticleModal, 'click', closeArticleModal);
+    addListener(dom.articleModal, 'click', handleModalBackdropClick);
+
+    [dom.homeProjectsGrid, dom.homeDevlogGrid, dom.projectsGrid, dom.devlogGrid, dom.searchResultsGrid]
+        .filter(Boolean)
+        .forEach((grid) => {
+            grid.addEventListener('click', handleArticleCardClick);
+            grid.addEventListener('keydown', handleArticleCardKeydown);
+        });
+
+    window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('popstate', handleBrowserNavigation);
 }
 
-// Navigation handling
-function handleNavigation(e) {
-    e.preventDefault();
-    const targetSection = e.target.getAttribute('href').substring(1);
-    
-    // Update active nav link
-    document.querySelectorAll('.nav-link').forEach(link => {
-        link.classList.remove('active');
-    });
-    e.target.classList.add('active');
-    
-    // Show target section
-    document.querySelectorAll('.section').forEach(section => {
-        section.classList.remove('active');
-    });
-    document.getElementById(targetSection).classList.add('active');
-    
-    currentView = targetSection;
-    
-    // Load appropriate content
-    if (targetSection === 'archive') {
-        renderArchive();
+function addListener(element, eventName, handler) {
+    if (element) {
+        element.addEventListener(eventName, handler);
     }
-    
-    // Close mobile menu if open
-    document.querySelector('.nav-list').classList.remove('show');
+}
+
+/* Navigation */
+function getInitialSection() {
+    const hash = window.location.hash.replace(/^#/, '');
+    return document.getElementById(hash)?.classList.contains('section') ? hash : 'home';
+}
+
+function handleNavigation(event) {
+    event.preventDefault();
+
+    const link = event.currentTarget;
+    const targetSectionId = link.getAttribute('href')?.replace(/^#/, '');
+
+    if (!targetSectionId || !document.getElementById(targetSectionId)?.classList.contains('section')) {
+        return;
+    }
+
+    activateSection(targetSectionId, true);
+}
+
+function activateSection(sectionId, updateHistory = true) {
+    const targetSection = document.getElementById(sectionId);
+    if (!targetSection || !targetSection.classList.contains('section')) {
+        return;
+    }
+
+    document.querySelectorAll('.section').forEach((section) => {
+        section.classList.toggle('active', section.id === sectionId);
+    });
+
+    dom.navLinks.forEach((link) => {
+        const isActive = link.getAttribute('href') === `#${sectionId}`;
+        link.classList.toggle('active', isActive);
+
+        if (isActive) {
+            link.setAttribute('aria-current', 'page');
+        } else {
+            link.removeAttribute('aria-current');
+        }
+    });
+
+    state.currentView = sectionId;
+    closeMobileMenu();
+
+    if (updateHistory && window.location.hash !== `#${sectionId}`) {
+        window.history.pushState({ section: sectionId }, '', `#${sectionId}`);
+    }
+
+    if (updateHistory) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    if (sectionId === 'home') {
+        renderHome();
+    } else if (sectionId === 'projects') {
+        renderProjects();
+    } else if (sectionId === 'devlog') {
+        renderDevlogs();
+    }
+}
+
+function handleBrowserNavigation() {
+    activateSection(getInitialSection(), false);
 }
 
 function toggleMobileMenu() {
-    document.querySelector('.nav-list').classList.toggle('show');
+    if (!dom.navList || !dom.mobileMenuToggle) {
+        return;
+    }
+
+    const isOpen = dom.navList.classList.toggle('show');
+    dom.mobileMenuToggle.setAttribute('aria-expanded', String(isOpen));
+    dom.mobileMenuToggle.setAttribute('aria-label', isOpen ? 'Close navigation menu' : 'Open navigation menu');
 }
 
-// Theme management
+function closeMobileMenu() {
+    if (!dom.navList || !dom.mobileMenuToggle) {
+        return;
+    }
+
+    dom.navList.classList.remove('show');
+    dom.mobileMenuToggle.setAttribute('aria-expanded', 'false');
+    dom.mobileMenuToggle.setAttribute('aria-label', 'Open navigation menu');
+}
+
+/* Theme */
+function initializeTheme() {
+    let savedTheme = null;
+
+    try {
+        savedTheme = localStorage.getItem(THEME_STORAGE_KEY)
+            || localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+    } catch (error) {
+        console.warn('Theme preference could not be read from local storage.', error);
+    }
+
+    state.isDarkMode = savedTheme === 'dark';
+    applyTheme();
+}
+
 function toggleTheme() {
-    isDarkMode = !isDarkMode;
-    const themeToggle = document.getElementById('themeToggle');
-    
-    if (isDarkMode) {
+    state.isDarkMode = !state.isDarkMode;
+    applyTheme();
+
+    try {
+        localStorage.setItem(THEME_STORAGE_KEY, state.isDarkMode ? 'dark' : 'light');
+    } catch (error) {
+        console.warn('Theme preference could not be saved.', error);
+    }
+}
+
+function applyTheme() {
+    if (state.isDarkMode) {
         document.body.setAttribute('data-theme', 'dark');
-        themeToggle.textContent = '☀️';
-        localStorage.setItem('capitalTrendTheme', 'dark');
     } else {
         document.body.removeAttribute('data-theme');
-        themeToggle.textContent = '🌙';
-        localStorage.setItem('capitalTrendTheme', 'light');
+    }
+
+    if (dom.themeToggle) {
+        dom.themeToggle.textContent = state.isDarkMode ? '☀️' : '🌙';
+        dom.themeToggle.setAttribute(
+            'aria-label',
+            state.isDarkMode ? 'Switch to light theme' : 'Switch to dark theme'
+        );
+        dom.themeToggle.setAttribute(
+            'title',
+            state.isDarkMode ? 'Switch to light theme' : 'Switch to dark theme'
+        );
     }
 }
 
-function checkTheme() {
-    const themeToggle = document.getElementById('themeToggle');
-    if (isDarkMode) {
-        themeToggle.textContent = '☀️';
-    } else {
-        themeToggle.textContent = '🌙';
-    }
-}
+/* Content loading */
+async function loadCMSArticles() {
+    setLoadingMessages();
+    state.loadError = null;
 
-// Admin functionality
-function handleAuthStateChange(user) {
-    if (user && user.email === 'kcw01280420@gmail.com') {
-        currentUser = user;
-        isAdmin = true;
-        showAdminDashboard();
-        showAuthStatus(`Admin access granted. Welcome, ${user.email}`, 'success');
-    } else if (user) {
-        currentUser = user;
-        isAdmin = false;
-        hideAdminDashboard();
-        showAuthStatus(`Signed in as ${user.email}`, 'success');
-    } else {
-        currentUser = null;
-        isAdmin = false;
-        hideAdminDashboard();
-    }
-}
+    const directoryUrl = new URL(
+        `https://api.github.com/repos/${SITE_CONFIG.githubOwner}/${SITE_CONFIG.githubRepository}/contents/${SITE_CONFIG.articlesDirectory}`
+    );
+    directoryUrl.searchParams.set('ref', SITE_CONFIG.githubBranch);
+    directoryUrl.searchParams.set('per_page', String(SITE_CONFIG.articlesPerPage));
 
-function showAdminDashboard() {
-    if (isAdmin) {
-        document.getElementById('adminDashboard').classList.remove('hidden');
-        loadAdminArticles();
-    }
-}
-
-function hideAdminDashboard() {
-    document.getElementById('adminDashboard').classList.add('hidden');
-}
-
-function signOut() {
-    window.signOutUser(window.firebaseAuth).then(() => {
-        showAuthStatus('Signed out successfully', 'success');
-    }).catch((error) => {
-        showAuthStatus(`Sign out failed: ${error.message}`, 'error');
-    });
-}
-
-// Article management
-function handleArticleSubmission(e) {
-    e.preventDefault();
-    
-    const title = document.getElementById('articleTitle').value;
-    const category = document.getElementById('articleCategory').value;
-    const content = document.getElementById('articleContent').value;
-    
-    const article = {
-        id: Date.now(),
-        title: title,
-        category: category,
-        content: content,
-        excerpt: content.substring(0, 150) + '...',
-        date: new Date().toISOString(),
-        attachments: getAttachments()
-    };
-    
-    articles.unshift(article);
-    saveData();
-    
-    // Reset form
-    document.getElementById('articleForm').reset();
-    document.getElementById('attachmentsPreview').innerHTML = '';
-    
-    // Refresh displays
-    renderArticles();
-    loadAdminArticles();
-    
-    alert('Article published successfully!');
-}
-
-function getAttachments() {
-    const attachments = [];
-    const preview = document.getElementById('attachmentsPreview');
-    const attachmentElements = preview.querySelectorAll('.attachment-preview');
-    
-    attachmentElements.forEach(element => {
-        const type = element.dataset.type;
-        const name = element.dataset.name;
-        const url = element.dataset.url || '#';
-        
-        attachments.push({
-            type: type,
-            name: name,
-            url: url
+    try {
+        const response = await fetch(directoryUrl.toString(), {
+            headers: {
+                Accept: 'application/vnd.github+json'
+            },
+            cache: 'no-store'
         });
-    });
-    
-    return attachments;
-}
 
-// File upload handling (simulated)
-function handleFileUpload(e) {
-    const files = Array.from(e.target.files);
-    const fileType = e.target.id === 'imageUpload' ? 'image' : 'pdf';
-    
-    files.forEach(file => {
-        addAttachmentPreview(fileType, file.name, URL.createObjectURL(file));
-    });
-}
+        if (!response.ok) {
+            throw new Error(getGitHubErrorMessage(response.status));
+        }
 
-function handleDocsLink(e) {
-    const url = e.target.value;
-    if (url && url.includes('docs.google.com')) {
-        const fileName = 'Google Doc: ' + url.split('/').pop();
-        addAttachmentPreview('docs', fileName, url);
-        e.target.value = '';
+        const directoryEntries = await response.json();
+        if (!Array.isArray(directoryEntries)) {
+            throw new Error('The GitHub content directory response was not a file list.');
+        }
+
+        const markdownFiles = directoryEntries.filter((entry) => (
+            entry
+            && entry.type === 'file'
+            && typeof entry.name === 'string'
+            && entry.name.toLowerCase().endsWith('.md')
+        ));
+
+        const results = await Promise.allSettled(
+            markdownFiles.map((file) => loadSingleMarkdownFile(file))
+        );
+
+        state.articles = results
+            .filter((result) => result.status === 'fulfilled' && result.value)
+            .map((result) => result.value)
+            .sort(compareArticlesByDate);
+
+        const failedFiles = results.filter((result) => result.status === 'rejected').length;
+        if (failedFiles > 0) {
+            console.warn(`${failedFiles} Markdown file(s) could not be loaded.`);
+        }
+
+        updateCategoryOptions();
+        renderAllContent();
+    } catch (error) {
+        state.articles = [];
+        state.loadError = error instanceof Error ? error.message : 'An unknown error occurred.';
+        console.error('Unable to load CMS articles:', error);
+        renderAllContent();
     }
 }
 
-function addAttachmentPreview(type, name, url) {
-    const preview = document.getElementById('attachmentsPreview');
-    const attachmentDiv = document.createElement('div');
-    attachmentDiv.className = 'attachment-preview';
-    attachmentDiv.dataset.type = type;
-    attachmentDiv.dataset.name = name;
-    attachmentDiv.dataset.url = url;
-    
-    const typeIcon = {
-        'image': '🖼️',
-        'pdf': '📄',
-        'docs': '📝'
-    };
-    
-    attachmentDiv.innerHTML = `
-        <span>${typeIcon[type]} ${name}</span>
-        <button type="button" onclick="removeAttachment(this)">×</button>
-    `;
-    
-    preview.appendChild(attachmentDiv);
+function getGitHubErrorMessage(status) {
+    if (status === 404) {
+        return 'The content/articles directory was not found in the studio repository. Create that directory and add Markdown files through the CMS.';
+    }
+
+    if (status === 403) {
+        return 'GitHub API rate limit reached. Please try again later.';
+    }
+
+    return `GitHub returned an HTTP ${status} response while loading content.`;
 }
 
-function removeAttachment(button) {
-    button.parentElement.remove();
+async function loadSingleMarkdownFile(file) {
+    const downloadUrl = file.download_url || getRawMarkdownUrl(file.name);
+    const response = await fetch(downloadUrl, { cache: 'no-store' });
+
+    if (!response.ok) {
+        throw new Error(`Could not load ${file.name} (HTTP ${response.status}).`);
+    }
+
+    const markdown = await response.text();
+    return parseMarkdownArticle(markdown, file.name);
 }
 
-// Article rendering
-function renderArticles() {
-    const grid = document.getElementById('articlesGrid');
-    
-    // Combine CMS articles and sample articles
-    const allArticles = [...cmsArticles, ...articles];
-    
-    // Sort by date (newest first)
-    allArticles.sort((a, b) => new Date(b.date) - new Date(a.date));
-    
-    const visibleArticles = allArticles.slice(0, 6); // Show latest 6 articles on home
-    
-    grid.innerHTML = visibleArticles.map(article => createArticleHTML(article)).join('');
+function getRawMarkdownUrl(fileName) {
+    const encodedPath = `${SITE_CONFIG.articlesDirectory}/${encodeURIComponent(fileName)}`;
+    return `https://raw.githubusercontent.com/${SITE_CONFIG.githubOwner}/${SITE_CONFIG.githubRepository}/${SITE_CONFIG.githubBranch}/${encodedPath}`;
 }
 
-function renderArchive() {
-    const grid = document.getElementById('archiveGrid');
-    
-    // Combine CMS articles and sample articles
-    const allArticles = [...cmsArticles, ...articles];
-    
-    // Sort by date (newest first)
-    allArticles.sort((a, b) => new Date(b.date) - new Date(a.date));
-    
-    grid.innerHTML = allArticles.map(article => createArticleHTML(article)).join('');
-}
+function parseMarkdownArticle(rawContent, fileName) {
+    const { frontmatter, body } = extractFrontmatter(rawContent);
+    const rawType = String(frontmatter.type || frontmatter.content_type || '').trim().toLowerCase();
+    const rawCategory = String(frontmatter.category || '').trim();
+    const categoryType = rawCategory.toLowerCase();
+    const projectTypes = ['project', 'projects', 'game', 'games', 'portfolio'];
+    const isProject = projectTypes.includes(rawType)
+        || (!rawType && projectTypes.includes(categoryType));
 
-function createArticleHTML(article) {
-    const date = new Date(article.date).toLocaleDateString();
-    const attachmentsHTML = article.attachments && article.attachments.length > 0 
-        ? `<div class="article-attachments">
-            ${article.attachments.map(att => 
-                `<a href="${att.url}" class="attachment-badge" target="_blank">${att.name}</a>`
-            ).join('')}
-           </div>`
+    const type = isProject ? 'project' : 'devlog';
+    const title = String(frontmatter.title || createTitleFromFilename(fileName)).trim();
+    const category = rawCategory || (isProject ? 'Project' : 'Devlog');
+    const parsedDate = frontmatter.date ? new Date(frontmatter.date) : null;
+    const date = parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? parsedDate.toISOString()
         : '';
-    
-    const clickHandler = article.isCMS ? `onclick="openArticleModal(${JSON.stringify(article).replace(/"/g, '&quot;')})"` : '';
-    
+
+    const renderedMarkdown = renderMarkdown(body);
+    const description = String(
+        frontmatter.description
+        || frontmatter.excerpt
+        || getPlainText(renderedMarkdown).slice(0, 180)
+    ).trim();
+
+    const image = frontmatter.image || frontmatter.cover || frontmatter.thumbnail || '';
+    const imageUrl = image ? resolveAssetUrl(String(image).trim()) : '';
+
+    return {
+        id: fileName.replace(/\.md$/i, ''),
+        title,
+        type,
+        category,
+        date,
+        author: String(frontmatter.author || 'C.W. Kim'),
+        description,
+        contentHtml: sanitizeMarkdownHtml(renderedMarkdown),
+        imageUrl,
+        featured: parseBoolean(frontmatter.featured),
+        tags: normalizeList(frontmatter.tags),
+        searchText: `${title} ${category} ${description} ${getPlainText(renderedMarkdown)}`.toLowerCase()
+    };
+}
+
+function extractFrontmatter(rawContent) {
+    const match = String(rawContent).match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
+
+    if (!match) {
+        return { frontmatter: {}, body: String(rawContent).trim() };
+    }
+
+    return {
+        frontmatter: parseSimpleFrontmatter(match[1]),
+        body: String(rawContent).slice(match[0].length).trim()
+    };
+}
+
+/*
+ * This small frontmatter reader supports the scalar fields used by the site:
+ * title, type, category, date, author, description, image, featured, and tags.
+ * Decap CMS writes normal YAML frontmatter; list values such as tags can be
+ * written as a YAML inline list (e.g. tags: [Godot, Prototype]).
+ */
+function parseSimpleFrontmatter(frontmatterText) {
+    const data = {};
+    const lines = String(frontmatterText).split(/\r?\n/);
+
+    for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index];
+        const trimmedLine = line.trim();
+        if (!trimmedLine || trimmedLine.startsWith('#')) {
+            continue;
+        }
+
+        const colonIndex = line.indexOf(':');
+        if (colonIndex <= 0) {
+            continue;
+        }
+
+        const key = line.slice(0, colonIndex).trim();
+        const rawValue = line.slice(colonIndex + 1).trim();
+        if (!key) {
+            continue;
+        }
+
+        if (rawValue === '|' || rawValue === '|-' || rawValue === '>' || rawValue === '>-') {
+            const blockLines = [];
+            const currentIndent = line.match(/^\s*/)[0].length;
+            let nextIndex = index + 1;
+
+            while (nextIndex < lines.length) {
+                const nextLine = lines[nextIndex];
+                if (nextLine.trim() && nextLine.match(/^\s*/)[0].length <= currentIndent) {
+                    break;
+                }
+                blockLines.push(nextLine.trim());
+                nextIndex += 1;
+            }
+
+            data[key] = rawValue.startsWith('>')
+                ? blockLines.join(' ').trim()
+                : blockLines.join('\n').trim();
+            index = nextIndex - 1;
+            continue;
+        }
+
+        if (rawValue === '') {
+            const listItems = [];
+            const currentIndent = line.match(/^\s*/)[0].length;
+            let nextIndex = index + 1;
+
+            while (nextIndex < lines.length) {
+                const nextLine = lines[nextIndex];
+                const itemMatch = nextLine.match(/^\s+-\s+(.*)$/);
+                if (itemMatch) {
+                    listItems.push(parseFrontmatterValue(itemMatch[1]));
+                    nextIndex += 1;
+                    continue;
+                }
+
+                if (!nextLine.trim()) {
+                    nextIndex += 1;
+                    continue;
+                }
+
+                if (nextLine.match(/^\s*/)[0].length <= currentIndent) {
+                    break;
+                }
+
+                break;
+            }
+
+            data[key] = listItems;
+            index = nextIndex - 1;
+            continue;
+        }
+
+        data[key] = parseFrontmatterValue(rawValue);
+    }
+
+    return data;
+}
+
+function parseFrontmatterValue(value) {
+    const text = String(value).trim();
+
+    if (!text) {
+        return '';
+    }
+
+    if (text.startsWith('"') && text.endsWith('"')) {
+        try {
+            return JSON.parse(text);
+        } catch (error) {
+            return text.slice(1, -1);
+        }
+    }
+
+    if (text.startsWith("'") && text.endsWith("'")) {
+        return text.slice(1, -1).replace(/''/g, "'");
+    }
+
+    if (text.toLowerCase() === 'true') return true;
+    if (text.toLowerCase() === 'false') return false;
+    if (text.startsWith('[') && text.endsWith(']')) {
+        return text.slice(1, -1)
+            .split(',')
+            .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+            .filter(Boolean);
+    }
+
+    return text;
+}
+
+function renderMarkdown(markdown) {
+    if (window.marked && typeof window.marked.parse === 'function') {
+        return window.marked.parse(markdown);
+    }
+
+    return `<p>${escapeHTML(markdown).replace(/\r?\n/g, '<br>')}</p>`;
+}
+
+function sanitizeMarkdownHtml(html) {
+    const template = document.createElement('template');
+    template.innerHTML = String(html);
+
+    const allowedTags = new Set([
+        'A', 'BLOCKQUOTE', 'BR', 'CODE', 'DEL', 'EM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+        'HR', 'IMG', 'LI', 'OL', 'P', 'PRE', 'STRONG', 'TABLE', 'TBODY', 'TD', 'TH',
+        'THEAD', 'TR', 'UL'
+    ]);
+
+    const cleanNode = (parent) => {
+        Array.from(parent.childNodes).forEach((node) => {
+            if (node.nodeType !== Node.ELEMENT_NODE) {
+                return;
+            }
+
+            if (!allowedTags.has(node.tagName)) {
+                node.replaceWith(document.createTextNode(node.textContent || ''));
+                return;
+            }
+
+            Array.from(node.attributes).forEach((attribute) => {
+                const attributeName = attribute.name.toLowerCase();
+                const allowedAttribute = (node.tagName === 'A' && ['href', 'title'].includes(attributeName))
+                    || (node.tagName === 'IMG' && ['src', 'alt', 'title'].includes(attributeName));
+
+                if (!allowedAttribute) {
+                    node.removeAttribute(attribute.name);
+                }
+            });
+
+            if (node.tagName === 'A') {
+                const href = node.getAttribute('href');
+                const resolvedHref = resolveContentLink(href);
+                if (!resolvedHref) {
+                    node.removeAttribute('href');
+                } else {
+                    node.setAttribute('href', resolvedHref);
+                    if (/^https?:\/\//i.test(resolvedHref)) {
+                        node.setAttribute('target', '_blank');
+                        node.setAttribute('rel', 'noopener noreferrer');
+                    }
+                }
+            }
+
+            if (node.tagName === 'IMG') {
+                const src = node.getAttribute('src');
+                const resolvedSrc = resolveAssetUrl(src || '');
+                if (!resolvedSrc) {
+                    node.remove();
+                    return;
+                }
+                node.setAttribute('src', resolvedSrc);
+                node.setAttribute('loading', 'lazy');
+            }
+
+            cleanNode(node);
+        });
+    };
+
+    cleanNode(template.content);
+    return template.innerHTML;
+}
+
+function isSafeUrl(value, allowedProtocols) {
+    if (!value) {
+        return false;
+    }
+
+    try {
+        const parsedUrl = new URL(value, window.location.href);
+        return allowedProtocols.includes(parsedUrl.protocol);
+    } catch (error) {
+        return false;
+    }
+}
+
+function resolveAssetUrl(value) {
+    const rawValue = String(value || '').trim();
+    if (!rawValue) {
+        return '';
+    }
+
+    try {
+        const siteBaseUrl = `${window.location.origin}${getSiteBasePath()}`;
+        const relativePath = rawValue.startsWith('/') ? rawValue.slice(1) : rawValue;
+        const resolved = new URL(relativePath, siteBaseUrl);
+        return ['http:', 'https:'].includes(resolved.protocol) ? resolved.href : '';
+    } catch (error) {
+        return '';
+    }
+}
+
+function resolveContentLink(value) {
+    const rawValue = String(value || '').trim();
+    if (!rawValue) {
+        return '';
+    }
+
+    if (rawValue.startsWith('#')) {
+        return rawValue;
+    }
+
+    if (/^(mailto:|tel:)/i.test(rawValue)) {
+        return rawValue;
+    }
+
+    if (/^https?:\/\//i.test(rawValue)) {
+        return isSafeUrl(rawValue, ['http:', 'https:']) ? rawValue : '';
+    }
+
+    return resolveAssetUrl(rawValue);
+}
+
+function getSiteBasePath() {
+    const path = window.location.pathname;
+    return path.endsWith('/') ? path : path.slice(0, path.lastIndexOf('/') + 1);
+}
+
+function createTitleFromFilename(fileName) {
+    return String(fileName)
+        .replace(/\.md$/i, '')
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function parseBoolean(value) {
+    return value === true || String(value).toLowerCase() === 'true';
+}
+
+function normalizeList(value) {
+    if (Array.isArray(value)) {
+        return value.map((item) => String(item).trim()).filter(Boolean);
+    }
+
+    if (typeof value === 'string' && value.trim()) {
+        return value.split(',').map((item) => item.trim()).filter(Boolean);
+    }
+
+    return [];
+}
+
+function getPlainText(html) {
+    const container = document.createElement('div');
+    container.innerHTML = String(html);
+    return (container.textContent || container.innerText || '').replace(/\s+/g, ' ').trim();
+}
+
+function compareArticlesByDate(first, second) {
+    const firstDate = first.date ? new Date(first.date).getTime() : 0;
+    const secondDate = second.date ? new Date(second.date).getTime() : 0;
+    return secondDate - firstDate;
+}
+
+/* Rendering */
+function setLoadingMessages() {
+    setGridMessage(dom.homeProjectsGrid, 'Loading projects...');
+    setGridMessage(dom.projectsGrid, 'Loading projects...');
+    setGridMessage(dom.homeDevlogGrid, 'Loading development notes...');
+    setGridMessage(dom.devlogGrid, 'Loading development notes...');
+}
+
+function renderAllContent() {
+    updateCategoryOptions();
+    renderHome();
+    renderProjects();
+    renderDevlogs();
+
+    if (dom.searchInput?.value.trim()) {
+        renderSearchResults(dom.searchInput.value.trim());
+    }
+}
+
+function renderHome() {
+    const projects = getProjects();
+    const featuredProjects = projects.filter((article) => article.featured);
+    const homeProjects = (featuredProjects.length ? featuredProjects : projects).slice(0, 3);
+    const homeDevlogs = getDevlogs().slice(0, 3);
+
+    renderArticleGrid(dom.homeProjectsGrid, homeProjects, getEmptyMessage('No projects have been published yet.'));
+    renderArticleGrid(dom.homeDevlogGrid, homeDevlogs, getEmptyMessage('No development notes have been published yet.'));
+}
+
+function renderProjects() {
+    if (!dom.projectsGrid) {
+        return;
+    }
+
+    const category = dom.categoryFilter?.value || '';
+    const dateFilter = dom.dateFilter?.value || '';
+    let projects = getProjects();
+
+    if (category) {
+        projects = projects.filter((article) => article.category === category);
+    }
+
+    if (dateFilter) {
+        const cutoff = getDateCutoff(dateFilter);
+        if (cutoff) {
+            projects = projects.filter((article) => article.date && new Date(article.date) >= cutoff);
+        }
+    }
+
+    renderArticleGrid(dom.projectsGrid, projects, getEmptyMessage('No projects match the selected filters.'));
+}
+
+function renderDevlogs() {
+    renderArticleGrid(
+        dom.devlogGrid,
+        getDevlogs(),
+        getEmptyMessage('No development notes have been published yet.')
+    );
+}
+
+function getProjects() {
+    return state.articles.filter((article) => article.type === 'project');
+}
+
+function getDevlogs() {
+    return state.articles.filter((article) => article.type !== 'project');
+}
+
+function getDateCutoff(filterValue) {
+    const now = new Date();
+
+    if (filterValue === 'today') {
+        return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    }
+
+    if (filterValue === 'week') {
+        return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    }
+
+    if (filterValue === 'month') {
+        return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    }
+
+    return null;
+}
+
+function updateCategoryOptions() {
+    if (!dom.categoryFilter) {
+        return;
+    }
+
+    const previousValue = dom.categoryFilter.value;
+    const categories = [...new Set(
+        getProjects()
+            .map((article) => article.category)
+            .filter(Boolean)
+    )].sort((first, second) => first.localeCompare(second));
+
+    dom.categoryFilter.innerHTML = '<option value="">All Categories</option>'
+        + categories.map((category) => (
+            `<option value="${escapeHTML(category)}">${escapeHTML(category)}</option>`
+        )).join('');
+
+    if (categories.includes(previousValue)) {
+        dom.categoryFilter.value = previousValue;
+    }
+}
+
+function renderArticleGrid(grid, articles, emptyMessage) {
+    if (!grid) {
+        return;
+    }
+
+    if (!articles.length) {
+        setGridMessage(grid, emptyMessage);
+        return;
+    }
+
+    grid.innerHTML = articles.map((article) => createArticleCard(article)).join('');
+}
+
+function setGridMessage(grid, message) {
+    if (!grid) {
+        return;
+    }
+
+    grid.innerHTML = `<p class="empty-state">${escapeHTML(message)}</p>`;
+}
+
+function getEmptyMessage(defaultMessage) {
+    return state.loadError
+        ? `Content could not be loaded. ${state.loadError}`
+        : defaultMessage;
+}
+
+function createArticleCard(article) {
+    const articleId = escapeHTML(article.id);
+    const title = escapeHTML(article.title);
+    const category = escapeHTML(article.category);
+    const description = escapeHTML(article.description || 'Open this entry to read more.');
+    const date = article.date ? escapeHTML(formatDate(article.date)) : 'Date not specified';
+    const imageHtml = article.imageUrl
+        ? `<div class="card-image-wrap"><img class="card-image" src="${escapeHTML(article.imageUrl)}" alt="${title}" loading="lazy"></div>`
+        : '';
+    const tagsHtml = article.tags.length
+        ? `<div class="article-card-footer">${article.tags.slice(0, 4).map((tag) => `<span class="article-tag">${escapeHTML(tag)}</span>`).join('')}</div>`
+        : '';
+    const cardTypeClass = article.type === 'project' ? 'project-card' : 'devlog-card';
+
     return `
-        <article class="article-card ${article.isCMS ? 'cms-article' : ''}" ${clickHandler}>
-            <div class="article-meta">
-                <span class="article-category">${article.category}</span>
-                <span class="article-date">${date}</span>
-                ${article.author && article.isCMS ? `<span class="article-author">By ${article.author}</span>` : ''}
+        <article class="article-card ${cardTypeClass}" data-article-id="${articleId}"
+            role="button" tabindex="0" aria-label="Open ${title}">
+            ${imageHtml}
+            <div class="article-card-body">
+                <div class="article-meta">
+                    <span class="article-category">${category}</span>
+                    <time>${date}</time>
+                </div>
+                <h3 class="article-title">${title}</h3>
+                <p class="article-excerpt">${description}</p>
+                ${tagsHtml}
             </div>
-            <h3 class="article-title">${article.title}</h3>
-            <p class="article-excerpt">${article.excerpt}</p>
-            ${attachmentsHTML}
-            ${article.isCMS ? '<div class="cms-badge">CMS Article</div>' : ''}
         </article>
     `;
 }
 
-function loadAdminArticles() {
-    const container = document.getElementById('adminArticlesList');
-    
-    container.innerHTML = articles.map(article => `
-        <div class="article-card">
-            <div class="article-meta">
-                <span class="article-category">${article.category}</span>
-                <span class="article-date">${new Date(article.date).toLocaleDateString()}</span>
-            </div>
-            <h3 class="article-title">${article.title}</h3>
-            <p class="article-excerpt">${article.excerpt}</p>
-            <div class="article-edit-controls">
-                <button class="edit-btn" onclick="editArticle(${article.id})">Edit</button>
-                <button class="delete-btn" onclick="deleteArticle(${article.id})">Delete</button>
-            </div>
-        </div>
-    `).join('');
-}
-
-function editArticle(id) {
-    const article = articles.find(a => a.id === id);
-    if (article) {
-        document.getElementById('articleTitle').value = article.title;
-        document.getElementById('articleCategory').value = article.category;
-        document.getElementById('articleContent').value = article.content;
-        
-        // Scroll to form
-        document.getElementById('articleForm').scrollIntoView({ behavior: 'smooth' });
-        
-        // Remove the article to be replaced
-        deleteArticle(id, false);
+function formatDate(dateValue) {
+    const date = new Date(dateValue);
+    if (Number.isNaN(date.getTime())) {
+        return 'Date not specified';
     }
-}
 
-function deleteArticle(id, confirm = true) {
-    if (confirm && !window.confirm('Are you sure you want to delete this article?')) {
-        return;
-    }
-    
-    articles = articles.filter(a => a.id !== id);
-    saveData();
-    renderArticles();
-    loadAdminArticles();
-    
-    if (confirm) {
-        alert('Article deleted successfully!');
-    }
-}
-
-// Search functionality
-function handleSearch() {
-    const query = document.getElementById('searchInput').value.toLowerCase();
-    
-    if (!query) {
-        renderArticles();
-        return;
-    }
-    
-    // Search both CMS and sample articles
-    const allArticles = [...cmsArticles, ...articles];
-    const filteredArticles = allArticles.filter(article => 
-        article.title.toLowerCase().includes(query) ||
-        article.content.toLowerCase().includes(query) ||
-        article.category.toLowerCase().includes(query)
-    );
-    
-    const grid = document.getElementById('articlesGrid');
-    grid.innerHTML = filteredArticles.map(article => createArticleHTML(article)).join('');
-    
-    if (filteredArticles.length === 0) {
-        grid.innerHTML = '<p>No articles found matching your search.</p>';
-    }
-}
-
-// Archive filtering
-function filterArchive() {
-    const categoryFilter = document.getElementById('categoryFilter').value;
-    const dateFilter = document.getElementById('dateFilter').value;
-    
-    // Filter both CMS and sample articles
-    const allArticles = [...cmsArticles, ...articles];
-    let filteredArticles = [...allArticles];
-    
-    // Filter by category
-    if (categoryFilter) {
-        filteredArticles = filteredArticles.filter(article => 
-            article.category === categoryFilter
-        );
-    }
-    
-    // Filter by date
-    if (dateFilter) {
-        const now = new Date();
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        
-        filteredArticles = filteredArticles.filter(article => {
-            const articleDate = new Date(article.date);
-            
-            switch (dateFilter) {
-                case 'today':
-                    return articleDate >= today;
-                case 'week':
-                    const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
-                    return articleDate >= weekAgo;
-                case 'month':
-                    const monthAgo = new Date(today.getFullYear(), today.getMonth() - 1, today.getDate());
-                    return articleDate >= monthAgo;
-                default:
-                    return true;
-            }
-        });
-    }
-    
-    const grid = document.getElementById('archiveGrid');
-    grid.innerHTML = filteredArticles.map(article => createArticleHTML(article)).join('');
-    
-    if (filteredArticles.length === 0) {
-        grid.innerHTML = '<p>No articles found with the selected filters.</p>';
-    }
-}
-
-// Load CMS articles from content/articles directory
-async function loadCMSArticles() {
-    try {
-        console.log('Loading CMS articles from GitHub...');
-        
-        // GitHub API endpoint for content/articles directory
-        const response = await fetch('https://api.github.com/repos/ant-cw/capital-trend/contents/content/articles', {
-            headers: {
-                'Accept': 'application/vnd.github.v3+json',
-                'User-Agent': 'capital-trend-website'
-            }
-        });
-        
-        if (!response.ok) {
-            console.log('GitHub API response not ok:', response.status, response.statusText);
-            if (response.status === 403) {
-                console.log('Rate limit exceeded, trying direct file access...');
-                await loadCMSArticlesDirect();
-                return;
-            }
-            renderArticles();
-            return;
-        }
-        
-        const files = await response.json();
-        console.log('Found files:', files.map(f => f.name));
-        
-        // Filter for markdown files only, exclude .gitkeep
-        const markdownFiles = files.filter(file => 
-            file.name.endsWith('.md') && 
-            file.name !== '.gitkeep' && 
-            file.type === 'file'
-        );
-        
-        console.log('Markdown files to load:', markdownFiles.map(f => f.name));
-        
-        if (markdownFiles.length === 0) {
-            console.log('No markdown files found in content/articles/');
-            renderArticles();
-            return;
-        }
-        
-        // Load each markdown file
-        const articlePromises = markdownFiles.map(async (file) => {
-            try {
-                console.log(`Loading article: ${file.name}`);
-                const fileResponse = await fetch(file.download_url);
-                
-                if (!fileResponse.ok) {
-                    console.error(`Failed to load ${file.name}:`, fileResponse.status);
-                    return null;
-                }
-                
-                const content = await fileResponse.text();
-                const article = parseMarkdownArticle(content, file.name);
-                console.log(`Successfully parsed: ${article.title}`);
-                return article;
-            } catch (error) {
-                console.error(`Error loading article ${file.name}:`, error);
-                return null;
-            }
-        });
-        
-        const loadedArticles = await Promise.all(articlePromises);
-        cmsArticles = loadedArticles.filter(article => article !== null);
-        
-        console.log(`Successfully loaded ${cmsArticles.length} CMS articles`);
-        
-        // Sort by date (newest first)
-        cmsArticles.sort((a, b) => new Date(b.date) - new Date(a.date));
-        
-        renderArticles();
-    } catch (error) {
-        console.error('Error loading CMS articles:', error);
-        // Fallback to direct file access
-        await loadCMSArticlesDirect();
-    }
-}
-
-// Fallback method to load known articles directly
-async function loadCMSArticlesDirect() {
-    console.log('Attempting direct file access...');
-    const knownFiles = ['sample-cms-article.md'];
-    const articlePromises = knownFiles.map(async (filename) => {
-        try {
-            const response = await fetch(`https://raw.githubusercontent.com/ant-cw/capital-trend/main/content/articles/${filename}`);
-            if (response.ok) {
-                const content = await response.text();
-                return parseMarkdownArticle(content, filename);
-            }
-        } catch (error) {
-            console.error(`Error loading ${filename}:`, error);
-        }
-        return null;
-    });
-    
-    const loadedArticles = await Promise.all(articlePromises);
-    cmsArticles = loadedArticles.filter(article => article !== null);
-    
-    // Sort by date (newest first)
-    cmsArticles.sort((a, b) => new Date(b.date) - new Date(a.date));
-    
-    renderArticles();
-}
-
-function parseMarkdownArticle(content, filename) {
-    try {
-        // Split frontmatter and content
-        const parts = content.split('---');
-        let frontmatter = {};
-        let markdownContent = content;
-        
-        // Check if content has frontmatter (starts with ---)
-        if (content.startsWith('---') && parts.length >= 3) {
-            const frontmatterText = parts[1];
-            markdownContent = parts.slice(2).join('---').trim();
-            
-            // Parse YAML frontmatter
-            frontmatterText.split('\n').forEach(line => {
-                const colonIndex = line.indexOf(':');
-                if (colonIndex > 0) {
-                    const key = line.substring(0, colonIndex).trim();
-                    const value = line.substring(colonIndex + 1).trim().replace(/^["']|["']$/g, '');
-                    if (key && value) {
-                        frontmatter[key] = value;
-                    }
-                }
-            });
-        }
-        
-        // Ensure marked is available
-        if (typeof marked === 'undefined') {
-            console.error('Marked library not loaded');
-            return null;
-        }
-        
-        // Convert markdown to HTML
-        const htmlContent = marked.parse(markdownContent);
-        
-        // Create excerpt from HTML content
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = htmlContent;
-        const textContent = tempDiv.textContent || tempDiv.innerText || '';
-        const excerpt = textContent.substring(0, 150) + (textContent.length > 150 ? '...' : '');
-        
-        // Generate a readable title from filename if not provided
-        const defaultTitle = filename
-            .replace('.md', '')
-            .replace(/-/g, ' ')
-            .replace(/\b\w/g, l => l.toUpperCase());
-        
-        // Parse date more robustly
-        let articleDate = new Date().toISOString();
-        if (frontmatter.date) {
-            const parsedDate = new Date(frontmatter.date);
-            if (!isNaN(parsedDate.getTime())) {
-                articleDate = parsedDate.toISOString();
-            }
-        }
-        
-        const article = {
-            id: filename.replace('.md', ''),
-            title: frontmatter.title || defaultTitle,
-            category: frontmatter.category || 'news',
-            content: htmlContent,
-            excerpt: excerpt,
-            date: articleDate,
-            author: frontmatter.author || 'Capital Trend',
-            isCMS: true
-        };
-        
-        console.log(`Parsed article: ${article.title} (${article.date})`);
-        return article;
-        
-    } catch (error) {
-        console.error(`Error parsing markdown article ${filename}:`, error);
-        return null;
-    }
-}
-
-function openArticleModal(article) {
-    const modal = document.getElementById('articleModal');
-    const title = document.getElementById('modalArticleTitle');
-    const content = document.getElementById('modalArticleContent');
-    const meta = document.getElementById('modalArticleMeta');
-    
-    title.textContent = article.title;
-    content.innerHTML = article.content;
-    
-    const date = new Date(article.date).toLocaleDateString();
-    meta.innerHTML = `
-        <span class="article-category">${article.category}</span>
-        <span class="article-date">${date}</span>
-        ${article.author ? `<span class="article-author">By ${article.author}</span>` : ''}
-    `;
-    
-    modal.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
-}
-
-function closeArticleModal() {
-    const modal = document.getElementById('articleModal');
-    modal.classList.add('hidden');
-    document.body.style.overflow = 'auto';
-}
-
-// Load sample articles for demonstration
-// function loadSampleArticles() { /* 샘플 기사 제거됨 */ }
-
-// Utility functions
-function formatDate(dateString) {
-    const date = new Date(dateString);
     return date.toLocaleDateString('en-US', {
         year: 'numeric',
-        month: 'long',
+        month: 'short',
         day: 'numeric'
     });
 }
 
-function truncateText(text, maxLength) {
-    if (text.length <= maxLength) return text;
-    return text.substring(0, maxLength) + '...';
-}
+/* Search */
+function handleSearch(event) {
+    event.preventDefault();
+    const query = dom.searchInput?.value.trim() || '';
 
-// Firebase Authentication Functions
-function signUp() {
-    const email = document.getElementById('authEmail').value;
-    const password = document.getElementById('authPassword').value;
-    
-    if (!email || !password) {
-        showAuthStatus('Please enter both email and password.', 'error');
+    if (!query) {
+        clearSearch();
         return;
     }
-    
-    if (password.length < 6) {
-        showAuthStatus('Password must be at least 6 characters long.', 'error');
+
+    renderSearchResults(query);
+}
+
+function renderSearchResults(query) {
+    if (!dom.searchResultsSection || !dom.searchResultsGrid) {
         return;
     }
-    
-    window.createUserWithEmailAndPassword(window.firebaseAuth, email, password)
-        .then((userCredential) => {
-            const user = userCredential.user;
-            clearAuthForm();
-        })
-        .catch((error) => {
-            showAuthStatus(`Sign up failed: ${error.message}`, 'error');
-        });
+
+    const normalizedQuery = query.toLowerCase();
+    const matches = state.articles.filter((article) => (
+        article.searchText.includes(normalizedQuery)
+        || article.tags.some((tag) => tag.toLowerCase().includes(normalizedQuery))
+    ));
+
+    dom.searchResultsSection.classList.remove('hidden');
+    renderArticleGrid(
+        dom.searchResultsGrid,
+        matches,
+        matches.length ? '' : `No results found for “${query}”.`
+    );
 }
 
-function signIn() {
-    const email = document.getElementById('authEmail').value;
-    const password = document.getElementById('authPassword').value;
-    
-    if (!email || !password) {
-        showAuthStatus('Please enter both email and password.', 'error');
+function clearSearch() {
+    if (dom.searchInput) {
+        dom.searchInput.value = '';
+    }
+    dom.searchResultsSection?.classList.add('hidden');
+    dom.searchResultsGrid?.replaceChildren();
+    dom.searchInput?.focus();
+}
+
+/* Article modal */
+function handleArticleCardClick(event) {
+    const card = event.target.closest('[data-article-id]');
+    if (!card || !event.currentTarget.contains(card)) {
         return;
     }
-    
-    window.signInWithEmailAndPassword(window.firebaseAuth, email, password)
-        .then((userCredential) => {
-            clearAuthForm();
-        })
-        .catch((error) => {
-            showAuthStatus(`Sign in failed: ${error.message}`, 'error');
-        });
+
+    openArticleModal(card.dataset.articleId);
 }
 
-function sendVerification() {
-    const user = window.firebaseAuth.currentUser;
-    
-    if (!user) {
-        showAuthStatus('Please sign in first before sending verification email.', 'error');
+function handleArticleCardKeydown(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') {
         return;
     }
-    
-    window.sendEmailVerification(user)
-        .then(() => {
-            showAuthStatus(`Verification email sent to ${user.email}`, 'success');
-        })
-        .catch((error) => {
-            showAuthStatus(`Failed to send verification email: ${error.message}`, 'error');
-        });
+
+    const card = event.target.closest('[data-article-id]');
+    if (!card || !event.currentTarget.contains(card)) {
+        return;
+    }
+
+    event.preventDefault();
+    openArticleModal(card.dataset.articleId);
 }
 
-function showAuthStatus(message, type) {
-    const statusElement = document.getElementById('authStatus');
-    statusElement.textContent = message;
-    statusElement.className = `auth-status ${type}`;
-    
-    // Auto-hide success messages after 5 seconds
-    if (type === 'success') {
-        setTimeout(() => {
-            statusElement.style.display = 'none';
-        }, 5000);
+function openArticleModal(articleId) {
+    const article = state.articles.find((item) => item.id === articleId);
+    if (!article || !dom.articleModal || !dom.modalArticleTitle || !dom.modalArticleContent) {
+        return;
+    }
+
+    state.activeArticleId = articleId;
+    state.lastFocusedElement = document.activeElement;
+
+    dom.modalArticleTitle.textContent = article.title;
+    dom.modalArticleContent.innerHTML = article.contentHtml;
+    renderModalMeta(article);
+
+    dom.articleModal.classList.remove('hidden');
+    dom.articleModal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    dom.closeArticleModal?.focus();
+}
+
+function renderModalMeta(article) {
+    if (!dom.modalArticleMeta) {
+        return;
+    }
+
+    dom.modalArticleMeta.replaceChildren();
+
+    const category = document.createElement('span');
+    category.className = 'article-category';
+    category.textContent = article.category;
+    dom.modalArticleMeta.appendChild(category);
+
+    const date = document.createElement('span');
+    date.textContent = article.date ? formatDate(article.date) : 'Date not specified';
+    dom.modalArticleMeta.appendChild(date);
+
+    if (article.author) {
+        const author = document.createElement('span');
+        author.textContent = `By ${article.author}`;
+        dom.modalArticleMeta.appendChild(author);
     }
 }
 
-function clearAuthForm() {
-    document.getElementById('authEmail').value = '';
-    document.getElementById('authPassword').value = '';
+function closeArticleModal() {
+    if (!dom.articleModal) {
+        return;
+    }
+
+    dom.articleModal.classList.add('hidden');
+    dom.articleModal.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+    state.activeArticleId = null;
+
+    if (state.lastFocusedElement instanceof HTMLElement) {
+        state.lastFocusedElement.focus();
+    }
 }
 
-// Export functions for testing (if needed)
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
-        handleSearch,
-        filterArchive,
-        createArticleHTML,
-        formatDate,
-        truncateText,
-        signUp,
-        signIn,
-        sendVerification
-    };
+function handleModalBackdropClick(event) {
+    if (event.target === dom.articleModal) {
+        closeArticleModal();
+    }
+}
+
+function handleGlobalKeydown(event) {
+    if (event.key === 'Escape' && dom.articleModal && !dom.articleModal.classList.contains('hidden')) {
+        closeArticleModal();
+    }
+}
+
+/* Utilities */
+function escapeHTML(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (character) => {
+        const replacements = {
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        };
+        return replacements[character];
+    });
 }
